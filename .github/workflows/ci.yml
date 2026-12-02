@@ -35,6 +35,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -55,6 +57,7 @@ jobs:
             "$IMAGE:sha-${GITHUB_SHA::7}"
 
       - name: GHCR 푸시
+        id: push
         if: github.event_name != 'pull_request'
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -63,3 +66,45 @@ jobs:
           docker push "$IMAGE:sha-${GITHUB_SHA::7}"
           DIGEST=$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE:sha-${GITHUB_SHA::7}")
           echo "pushed: $DIGEST" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "digest=${DIGEST#*@}" >> "$GITHUB_OUTPUT"
+
+  update-manifest:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    env:
+      MANIFEST_REPO: mirim-cha/paas-k8s-manifests
+      MANIFEST_FILE: apps/demo-app/deployment.yaml
+      DIGEST: ${{ needs.build.outputs.digest }}
+    steps:
+      - name: 매니페스트 저장소 Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: mirim-cha/paas-k8s-manifests
+          token: ${{ secrets.MANIFEST_REPO_TOKEN }}
+          path: manifests
+
+      - name: image 줄 교체
+        working-directory: manifests
+        run: |
+          test -n "$DIGEST" || { echo "digest 없음"; exit 1; }
+          NEW="${IMAGE}:sha-${GITHUB_SHA::7}@${DIGEST}"
+          sed -i -E "s|ghcr\.io/mirim-cha/paas-demo-app[^[:space:]]*|${NEW}|" "$MANIFEST_FILE"
+          grep -n "image:" "$MANIFEST_FILE"
+          git diff --stat
+
+      - name: PR 생성
+        working-directory: manifests
+        env:
+          GH_TOKEN: ${{ secrets.MANIFEST_REPO_TOKEN }}
+        run: |
+          if git diff --quiet; then echo "변경 없음"; exit 0; fi
+          BRANCH="deploy/demo-app-sha-${GITHUB_SHA::7}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          git commit -am "deploy(demo-app): sha-${GITHUB_SHA::7}"
+          git push origin "$BRANCH"
+          gh pr create --repo "$MANIFEST_REPO" --base main --head "$BRANCH" \
+            --title "deploy(demo-app): sha-${GITHUB_SHA::7}" \
+            --body "Source commit: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA}"$'\n'"Image: ${IMAGE}@${DIGEST}"
