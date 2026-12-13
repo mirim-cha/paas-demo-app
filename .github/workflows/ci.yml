@@ -3,31 +3,24 @@ name: ci
 on:
   push:
     branches: [main]
-    paths-ignore: ["README.md"]
   pull_request:
-  workflow_dispatch:
-
-permissions:
-  contents: read
 
 env:
   IMAGE: ghcr.io/mirim-cha/paas-demo-app
-  PYTHON_IMAGE: python:3.13-slim
   TRIVY_IMAGE: aquasec/trivy:0.58.1
 
 jobs:
   test:
     runs-on: ubuntu-24.04
+    container: python:3.13-slim
+    permissions:
+      contents: read
     steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-
-      - name: 단위 테스트 (pytest)
-        run: |
-          docker run --rm -v "$PWD":/src -w /src "$PYTHON_IMAGE" \
-            sh -c "pip install --quiet -r requirements-dev.txt && python -m pytest -q"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: install
+        run: pip install --no-cache-dir -r requirements-dev.txt
+      - name: pytest
+        run: pytest -q
 
   build:
     needs: test
@@ -38,73 +31,62 @@ jobs:
     outputs:
       digest: ${{ steps.push.outputs.digest }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-
-      - name: 이미지 빌드
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: build
         run: |
           docker build \
             --build-arg APP_VERSION="${GITHUB_SHA::7}" \
             --label org.opencontainers.image.source="https://github.com/${GITHUB_REPOSITORY}" \
-            -t "$IMAGE:sha-${GITHUB_SHA::7}" .
-
-      - name: 취약점 스캔 (Trivy)
+            -t "${IMAGE}:sha-${GITHUB_SHA::7}" .
+      - name: trivy
         run: |
-          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock "$TRIVY_IMAGE" \
-            image --exit-code 1 --severity CRITICAL,HIGH --ignore-unfixed --no-progress \
-            "$IMAGE:sha-${GITHUB_SHA::7}"
-
-      - name: GHCR 푸시
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock "${TRIVY_IMAGE}" \
+            image --exit-code 1 --severity CRITICAL,HIGH --ignore-unfixed \
+            "${IMAGE}:sha-${GITHUB_SHA::7}"
+      - name: push
         id: push
         if: github.event_name != 'pull_request'
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ github.actor }}
         run: |
-          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker push "$IMAGE:sha-${GITHUB_SHA::7}"
-          DIGEST=$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE:sha-${GITHUB_SHA::7}")
-          echo "pushed: $DIGEST" | tee -a "$GITHUB_STEP_SUMMARY"
-          echo "digest=${DIGEST#*@}" >> "$GITHUB_OUTPUT"
+          echo "${GHCR_TOKEN}" | docker login ghcr.io -u "${GHCR_USER}" --password-stdin
+          docker push "${IMAGE}:sha-${GITHUB_SHA::7}"
+          REF=$(docker inspect --format='{{index .RepoDigests 0}}' "${IMAGE}:sha-${GITHUB_SHA::7}")
+          echo "pushed: ${REF}" >> "${GITHUB_STEP_SUMMARY}"
+          echo "digest=${REF#*@}" >> "${GITHUB_OUTPUT}"
 
   update-manifest:
     needs: build
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    env:
-      MANIFEST_REPO: mirim-cha/paas-k8s-manifests
-      MANIFEST_FILE: apps/demo-app/deployment.yaml
-      DIGEST: ${{ needs.build.outputs.digest }}
+    permissions:
+      contents: read
     steps:
-      - name: 매니페스트 저장소 Checkout
+      - name: checkout manifests
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: mirim-cha/paas-k8s-manifests
           token: ${{ secrets.MANIFEST_REPO_TOKEN }}
           path: manifests
-
-      - name: image 줄 교체
-        working-directory: manifests
-        run: |
-          test -n "$DIGEST" || { echo "digest 없음"; exit 1; }
-          NEW="${IMAGE}:sha-${GITHUB_SHA::7}@${DIGEST}"
-          sed -i -E "s|ghcr\.io/mirim-cha/paas-demo-app[^[:space:]]*|${NEW}|" "$MANIFEST_FILE"
-          grep -n "image:" "$MANIFEST_FILE"
-          git diff --stat
-
-      - name: PR 생성
+      - name: update image and open PR
         working-directory: manifests
         env:
           GH_TOKEN: ${{ secrets.MANIFEST_REPO_TOKEN }}
+          DIGEST: ${{ needs.build.outputs.digest }}
         run: |
-          if git diff --quiet; then echo "변경 없음"; exit 0; fi
-          BRANCH="deploy/demo-app-sha-${GITHUB_SHA::7}"
+          SHORT="${GITHUB_SHA::7}"
+          NEW="${IMAGE}:sha-${SHORT}@${DIGEST}"
+          BRANCH="deploy/demo-app-sha-${SHORT}"
+          sed -i -E "s|ghcr\.io/mirim-cha/paas-demo-app[^[:space:]]*|${NEW}|" apps/demo-app/deployment.yaml
+          if git diff --quiet; then
+            echo "image line unchanged"; exit 0
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -b "$BRANCH"
-          git commit -am "deploy(demo-app): sha-${GITHUB_SHA::7}"
-          git push origin "$BRANCH"
-          gh pr create --repo "$MANIFEST_REPO" --base main --head "$BRANCH" \
-            --title "deploy(demo-app): sha-${GITHUB_SHA::7}" \
-            --body "Source commit: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA}"$'\n'"Image: ${IMAGE}@${DIGEST}"
+          git checkout -b "${BRANCH}"
+          git commit -am "demo-app: image sha-${SHORT}"
+          git push origin "${BRANCH}"
+          gh pr create --repo mirim-cha/paas-k8s-manifests --base main --head "${BRANCH}" \
+            --title "demo-app: image sha-${SHORT}" \
+            --body "paas-demo-app ${GITHUB_SHA} build. digest ${DIGEST}"
