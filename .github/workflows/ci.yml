@@ -20,7 +20,7 @@ jobs:
       - name: install
         run: pip install --no-cache-dir -r requirements-dev.txt
       - name: pytest
-        run: pytest -q
+        run: python -m pytest -q
 
   build:
     needs: test
