@@ -4,11 +4,11 @@ RUN apt-get update \
  && apt-get upgrade -y \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
-RUN useradd --create-home appuser
-USER appuser
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt \
  && pip uninstall -y pip
+RUN useradd --create-home appuser
+USER appuser
 COPY app.py .
 ARG APP_VERSION=dev
 ENV APP_VERSION=$APP_VERSION
